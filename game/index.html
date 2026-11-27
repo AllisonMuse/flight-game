@@ -3,22 +3,130 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Skyline Courier — Island Airlift</title>
+<title>Skyline Courier 3D — Island Airlift</title>
 <style>
-  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #0b1526; }
-  #game { display: block; width: 100vw; height: 100vh; }
-  #status {
-    position: fixed; left: 8px; bottom: 6px; z-index: 10;
-    font: 12px system-ui, sans-serif; color: rgba(232, 242, 251, 0.75);
-    background: rgba(8, 18, 34, 0.55); padding: 4px 10px; border-radius: 8px;
-    pointer-events: none; max-width: 90vw; white-space: nowrap;
-    overflow: hidden; text-overflow: ellipsis;
-  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #0b1526;
+    font-family: "Segoe UI", system-ui, sans-serif; color: #fff; }
+  #gl, #hud { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #hud { pointer-events: none; z-index: 3; }
+  #hud-ui { position: absolute; inset: 0; z-index: 4; pointer-events: none; display: none; }
+  #objective { position: absolute; top: 84px; left: 50%; transform: translateX(-50%);
+    background: rgba(8,12,20,.72); border: 1px solid rgba(255,255,255,.25);
+    padding: 6px 14px; font: bold 14px monospace; letter-spacing: .5px; white-space: nowrap; }
+  #chatter { position: absolute; bottom: 190px; left: 50%; transform: translateX(-50%);
+    background: rgba(8,12,20,.72); border-left: 3px solid #ffb454; padding: 6px 12px;
+    font: 13px monospace; transition: opacity .5s; white-space: nowrap; }
+  #warn { position: absolute; top: 130px; left: 50%; transform: translateX(-50%);
+    font: bold 16px monospace; color: #ff5a4d; }
+  #toasts { position: absolute; top: 120px; right: 16px; display: flex; flex-direction: column; gap: 6px; }
+  .toast { background: rgba(8,12,20,.85); border: 1px solid #ffb454; color: #ffd9a0;
+    padding: 8px 12px; font: bold 13px monospace; }
+  #controls-bar { position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%);
+    z-index: 5; font: 12px monospace; color: rgba(255,255,255,.75);
+    background: rgba(8,12,20,.6); padding: 5px 12px; white-space: nowrap; }
+  .screen { position: absolute; inset: 0; z-index: 6; display: none;
+    flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+    background: rgba(5, 9, 18, .45); text-align: center; padding: 20px; }
+  .screen h1 { font-size: 52px; letter-spacing: 4px; text-shadow: 0 3px 18px rgba(0,0,0,.8); }
+  .screen h1 .accent { color: #ffb454; }
+  .screen h2 { font-size: 30px; letter-spacing: 2px; text-shadow: 0 2px 12px rgba(0,0,0,.8); }
+  .screen p { max-width: 560px; font-size: 15px; line-height: 1.5; color: #e8eef7;
+    text-shadow: 0 1px 6px rgba(0,0,0,.9); }
+  .screen button { pointer-events: auto; cursor: pointer; font: bold 15px monospace;
+    letter-spacing: 1px; color: #0b1526; background: #ffb454; border: none;
+    padding: 12px 26px; border-radius: 4px; }
+  .screen button:hover { background: #ffc978; }
+  .screen button.secondary { background: rgba(255,255,255,.15); color: #fff;
+    border: 1px solid rgba(255,255,255,.5); }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
+  #title-stats { font: 13px monospace; color: #ffd9a0; }
+  .panel { background: rgba(8,12,20,.82); border: 1px solid rgba(255,255,255,.25);
+    padding: 14px 18px; max-width: 720px; width: 100%; text-align: left; }
+  .panel h3 { font: bold 14px monospace; letter-spacing: 1px; color: #ffb454; margin-bottom: 10px; }
+  #sortie-list, #refit-list, #feat-list { display: flex; flex-direction: column; gap: 8px; }
+  .sortie-btn { display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+    background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.25);
+    color: #fff; padding: 10px 14px; cursor: pointer; font: 14px monospace; text-align: left; }
+  .sortie-btn:hover { border-color: #ffb454; background: rgba(255,180,84,.12); }
+  .sortie-btn small { color: rgba(255,255,255,.65); font-size: 12px; }
+  .refit { display: flex; align-items: center; gap: 10px; font: 13px monospace; }
+  .refit b { min-width: 170px; }
+  .refit small { color: rgba(255,255,255,.65); flex: 1; }
+  .refit button { padding: 6px 12px; font-size: 12px; }
+  .refit button:disabled { background: rgba(255,255,255,.15); color: rgba(255,255,255,.5); cursor: default; }
+  .feat { font: 13px monospace; color: rgba(255,255,255,.55); }
+  .feat.got { color: #ffd9a0; }
+  .feat small { color: rgba(255,255,255,.5); margin-left: 6px; }
+  #debrief-stars { font-size: 34px; color: #ffb454; letter-spacing: 6px; }
+  #status { position: absolute; top: 8px; left: 8px; z-index: 9; font: 13px monospace; color: #ff9d9d; }
+  #screen-hangar, #screen-briefing, #screen-debrief { overflow-y: auto; justify-content: flex-start; padding-top: 40px; }
 </style>
 </head>
 <body>
-<canvas id="game"></canvas>
-<div id="status">Skyline Courier — loading…</div>
+<canvas id="gl"></canvas>
+<canvas id="hud"></canvas>
+<div id="hud-ui">
+  <div id="objective"></div>
+  <div id="chatter"></div>
+  <div id="warn"></div>
+  <div id="toasts"></div>
+</div>
+<div id="controls-bar">ARROWS fly · SHIFT/CTRL throttle · SPACE boost · F flaps · G gear · C camera · P pause · M mute · drag mouse to steer</div>
+
+<div class="screen" id="screen-title" style="display:flex">
+  <h1>SKYLINE <span class="accent">COURIER</span> 3D</h1>
+  <p>Island Airlift — the little red Kestrel flies the mail, the medicine and the
+  mangoes across seven islands. Seven sorties, four regulars waiting on the
+  ground, one carrier deck at the end of the world.</p>
+  <div id="title-stats"></div>
+  <div class="row">
+    <button id="btn-fly">FLY THE MAIL</button>
+    <button id="btn-endless" class="secondary">ENDLESS SKIES</button>
+    <button id="btn-mute" class="secondary">SOUND ON</button>
+  </div>
+</div>
+
+<div class="screen" id="screen-hangar">
+  <h2>HANGAR — TANOA STRIP</h2>
+  <div id="hangar-stars" style="font: bold 14px monospace; color:#ffd9a0"></div>
+  <div class="panel"><h3>SORTIES</h3><div id="sortie-list"></div></div>
+  <div class="panel"><h3>KESTREL REFITS — stars are the currency</h3><div id="refit-list"></div></div>
+  <div class="panel"><h3>FEATS</h3><div id="feat-list"></div></div>
+  <div class="row"><button id="btn-hangar-back" class="secondary">BACK TO TITLE</button></div>
+</div>
+
+<div class="screen" id="screen-briefing">
+  <h2 id="brief-title"></h2>
+  <p id="brief-text"></p>
+  <div id="brief-meta" style="font: 13px monospace; color:#ffd9a0"></div>
+  <div class="row">
+    <button id="btn-brief-go">TAKE OFF</button>
+    <button id="btn-brief-back" class="secondary">BACK TO HANGAR</button>
+  </div>
+</div>
+
+<div class="screen" id="screen-debrief">
+  <h2 id="debrief-title"></h2>
+  <div id="debrief-stars"></div>
+  <p id="debrief-stats"></p>
+  <div class="row">
+    <button id="btn-debrief-again">FLY AGAIN</button>
+    <button id="btn-debrief-next">NEXT SORTIE</button>
+    <button id="btn-debrief-hangar" class="secondary">HANGAR</button>
+  </div>
+</div>
+
+<div class="screen" id="screen-pause">
+  <h2>PAUSED</h2>
+  <p>The Kestrel waits on the wind.</p>
+  <div class="row">
+    <button id="btn-pause-resume">RESUME</button>
+    <button id="btn-pause-quit" class="secondary">QUIT TO HANGAR</button>
+  </div>
+</div>
+
+<div id="status"></div>
 <script type="module" src="./src/main.js"></script>
 </body>
 </html>

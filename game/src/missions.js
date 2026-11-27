@@ -1,179 +1,209 @@
-// Missions: sortie state, objectives, rings, scoring, stars, feats and endless mode.
-import { SORTIES, ENDLESS, CHARACTERS } from './config.js';
+// Sortie state machine: objectives in order (rings, drops, landings),
+// scoring, stars, and the Endless Skies generator. Pure logic — no DOM.
+
+import { SORTIES, ENDLESS, RUNWAYS } from './config.js';
 import { clamp } from './random.js';
-import { newAircraft, passedRing, ringAccuracy } from './aircraft.js';
-import { terrainHeight } from './terrain.js';
+import { groundHeight } from './world.js';
 
-export function startSortie(sortieId, upgrades = {}) {
-  const s = SORTIES.find((x) => x.id === sortieId);
-  const r1 = s.rings[0];
-  const r2 = s.rings[1] || [r1[0], r1[1], r1[2] + 1000];
-  // Start ~1200 m before the first ring, on the ground, facing it — every sortie
-  // begins close to the action instead of a long transit from the home strip.
-  let dx = r1[0] - r2[0], dz = r1[2] - r2[2];
-  const len = Math.hypot(dx, dz) || 1;
-  dx /= len; dz /= len;
-  const startX = r1[0] + dx * 1200, startZ = r1[2] + dz * 1200;
-  const heading = Math.atan2(r1[0] - startX, r1[2] - startZ) * 180 / Math.PI;
-  const a = newAircraft(startX, terrainHeight(startX, startZ) + 2, startZ, heading, upgrades);
-  a.speed = 0; a.throttle = 0; a.grounded = true;
-  return {
-    kind: 'sortie', sortie: s, aircraft: a,
-    ringIndex: 0, ringsHit: 0, ringsTotal: s.rings.length,
-    deadCentre: 0, score: 0, time: 0, landed: false, finished: false,
-    chatterIndex: 0, chatterTimer: 6, message: '', messageTimer: 0,
-    damageAtStart: 0,
-  };
-}
+export const RING_RADIUS = 26;
 
-export function startEndless(upgrades = {}) {
-  const a = newAircraft(ENDLESS.start[0], ENDLESS.start[1], ENDLESS.start[2], 0, upgrades);
-  return {
-    kind: 'endless', sortie: null, aircraft: a,
-    ringIndex: 0, ringsHit: 0, ringsTotal: Infinity,
-    deadCentre: 0, score: 0, time: 0, landed: false, finished: false,
-    chatterIndex: 0, chatterTimer: 8, message: '', messageTimer: 0,
-    nextRing: nextEndlessRing(0),
-    speedBonus: 0,
-  };
-}
-
-export function nextEndlessRing(n) {
-  // Rings march north with a sideways weave; y varies with the terrain ahead.
-  const z = ENDLESS.start[2] + (n + 1) * ENDLESS.ringGap;
-  const x = ENDLESS.start[0] + Math.sin(n * 1.7) * 1100;
-  const y = Math.max(terrainHeight(x, z) + 180, 320 + 40 * Math.sin(n * 0.9));
-  return [x, y, z, 55];
-}
-
-export function currentRing(m) {
-  if (m.kind === 'endless') return m.nextRing;
-  return m.sortie.rings[m.ringIndex] || null;
-}
-
-export function ringCatchRadius(m) {
-  const base = (currentRing(m) || [0, 0, 0, 55])[3];
-  const nav = (m.aircraft.upgrades || {}).ringRadius || 1;
-  return base * nav;
-}
-
-// Advance mission state by dt seconds. Returns events: [{type: 'ring'|'landed'|'crashed'|'fuel'|'chatter', ...}]
-export function stepMission(m, dt) {
-  const events = [];
-  const a = m.aircraft;
-  m.time += dt;
-  if (m.messageTimer > 0) { m.messageTimer -= dt; if (m.messageTimer <= 0) m.message = ''; }
-
-  // Radio chatter on a timer.
-  m.chatterTimer -= dt;
-  const lines = m.kind === 'sortie' ? m.sortie.chatter : ['Endless Skies: rings keep coming. How far can you go?', 'Tower: You are clear of traffic. The sky is yours.'];
-  if (m.chatterTimer <= 0 && m.chatterIndex < lines.length) {
-    m.message = lines[m.chatterIndex]; m.messageTimer = 6; m.chatterIndex++; m.chatterTimer = 14;
-    events.push({ type: 'chatter', text: m.message });
+export class Mission {
+  constructor(sortie, refits) {
+    this.sortie = sortie;
+    this.refits = refits || { engine: 0, tank: 0, airframe: 0, nav: 0, stol: 0 };
+    this.objectives = sortie.objectives.map((o) => ({ ...o, done: false }));
+    this.index = 0;
+    this.score = 0;
+    this.time = 0;
+    this.ringsHit = 0;
+    this.ringsCentre = 0;
+    this.dropsHit = 0;
+    this.finished = false;
+    this.failed = false;
+    this.failReason = '';
+    this.stars = 0;
+    this.radio = []; // [time, who, text] lines the HUD shows
+    this.radioAt = 0;
+    this.dropCooldown = 0;
+    this.magnet = 1 + 0.3 * this.refits.nav;
   }
 
-  // Take-off: once airborne, the sortie clock and scoring start for real.
-  // airborneTime gives a grace window so a bounce on the take-off roll
-  // does not end the sortie.
-  if (!a.grounded) {
-    if (!m.airborne) m.airborne = true;
-    m.airborneTime = (m.airborneTime || 0) + dt;
+  get current() {
+    return this.objectives[this.index] || null;
   }
 
-  const ring = currentRing(m);
-  if (ring && !a.crashed && !a.grounded) {
-    if (passedRing(a, ring, ringCatchRadius(m))) {
-      const acc = ringAccuracy(a, ring);
-      if (acc > 0.92) m.deadCentre++;
-      const points = 100 + Math.round(acc * 100) + (m.kind === 'endless' ? Math.round(m.speedBonus) : 0);
-      m.score += points;
-      m.ringsHit++;
-      m.ringIndex++;
-      if (m.kind === 'endless') {
-        m.nextRing = nextEndlessRing(m.ringsHit);
-        m.speedBonus += ENDLESS.speedRamp;
-        a.fuel = Math.min(a.fuelCapacity, a.fuel + 6); // a sip of fuel per ring
+  get progress() {
+    return `${this.index}/${this.objectives.length}`;
+  }
+
+  // Start position: on the home strip, heading 000 (east, down the strip).
+  startPose() {
+    const rw = RUNWAYS[0];
+    return { x: rw.x - 220, y: groundHeight(rw.x - 220, rw.z) + 0.5, z: rw.z, heading: 0, speed: 0 };
+  }
+
+  say(who, text) {
+    this.radio.push({ t: this.time, who, text });
+  }
+
+  update(dt, flight) {
+    if (this.finished || this.failed) return;
+    this.time += dt;
+    this.dropCooldown = Math.max(0, this.dropCooldown - dt);
+    const obj = this.current;
+    if (!obj) {
+      this.finish(flight);
+      return;
+    }
+    if (obj.kind === 'ring') {
+      const dx = flight.x - obj.x;
+      const dy = flight.y - obj.y;
+      const dz = flight.z - obj.z;
+      const d = Math.hypot(dx, dy, dz);
+      if (d < RING_RADIUS * this.magnet) {
+        const centre = d < 9;
+        if (centre) this.ringsCentre++;
+        this.ringsHit++;
+        const pts = centre ? 250 : 150;
+        this.score += pts;
+        flight.fuel = Math.min(flight.fuelCapacity || 100, flight.fuel + 2);
+        obj.done = true;
+        this.index++;
+        this.say('TOWER', centre ? 'Dead centre! Beautiful flying.' : 'Ring clear. Next one is on your nose.');
       }
-      events.push({ type: 'ring', accuracy: acc, points });
+    } else if (obj.kind === 'drop') {
+      const d = Math.hypot(flight.x - obj.x, flight.z - obj.z);
+      const level = Math.abs(flight.pitch) < 0.12 && flight.speed < 130 * 0.51444;
+      if (d < 40 && level && flight.agl < 120 && flight.agl > 25) {
+        obj.done = true;
+        this.dropsHit++;
+        this.score += 300;
+        this.index++;
+        this.say('TOWER', 'Drop away — right on the mark. The clinic has it.');
+      }
+    } else if (obj.kind === 'land') {
+      if (flight.landed) {
+        const rw = flight.runwayUnder();
+        const wanted = obj.runway;
+        if (rw && rw.id === wanted) {
+          obj.done = true;
+          this.index++;
+          this.score += 400;
+          this.say('TOWER', `Wheels down on ${rw.name}. Welcome home, Courier.`);
+        } else if (rw) {
+          // Landed on the wrong strip: counts as a finish, but no landing points.
+          obj.done = true;
+          this.index++;
+          this.say('TOWER', `That is ${rw.name}, not the briefed strip — still, you are down safe.`);
+        }
+      }
+    }
+    if (flight.landed && this.current && this.current.kind !== 'land') {
+      // Put her down early: the sortie is over, and the plane is parked.
+      this.failed = true;
+      this.failReason = 'You put her down before the last objective. The sortie is over.';
+    }
+    if (flight.crashed) {
+      this.failed = true;
+      this.failReason = 'The Kestrel is down. The islanders are already sending a boat.';
+    }
+    if (flight.fuel <= 0 && flight.agl > 30) {
+      this.failed = true;
+      this.failReason = 'Out of fuel over open water. The Kestrel went in the drink.';
+    }
+    if (this.index >= this.objectives.length) this.finish(flight);
+  }
+
+  finish(flight) {
+    if (this.finished) return;
+    this.finished = true;
+    // Stars: 1 for finishing, +1 for time (or fuel), +1 for ring accuracy.
+    let stars = 1;
+    const s = this.sortie;
+    if (s.parTime) {
+      if (this.time <= s.parTime) stars++;
+    } else if (flight.fuel >= 40) {
+      stars++;
+    }
+    const totalRings = this.objectives.filter((o) => o.kind === 'ring').length;
+    if (totalRings > 0 && this.ringsCentre >= Math.ceil(totalRings / 2)) stars++;
+    this.stars = Math.min(3, stars);
+    this.score += Math.round(flight.fuel) * 2 + this.stars * 100;
+  }
+}
+
+// Endless Skies: rings keep coming, the wind picks up, a sip of fuel per ring.
+export class EndlessMission {
+  constructor(refits, rng) {
+    this.refits = refits;
+    this.rng = rng;
+    this.objectives = [];
+    this.index = 0;
+    this.score = 0;
+    this.time = 0;
+    this.ringsHit = 0;
+    this.finished = false;
+    this.failed = false;
+    this.failReason = '';
+    this.windLevel = 0;
+    this.radio = [];
+    this.spawnRing();
+  }
+
+  get current() {
+    return this.objectives[this.index] || null;
+  }
+
+  startPose() {
+    const rw = RUNWAYS[0];
+    return { x: rw.x - 220, y: groundHeight(rw.x - 220, rw.z) + 0.5, z: rw.z, heading: 90, speed: 0 };
+  }
+
+  spawnRing() {
+    const r = this.rng;
+    const a = r() * Math.PI * 2;
+    const d = 500 + r() * 700;
+    const cx = this.index === 0 ? 0 : this.objectives[this.index - 1].x;
+    const cz = this.index === 0 ? 0 : this.objectives[this.index - 1].z;
+    const x = Math.max(-1900, Math.min(1900, cx + Math.cos(a) * d));
+    const z = Math.max(-1900, Math.min(1900, cz + Math.sin(a) * d));
+    const y = 70 + r() * 110;
+    this.objectives.push({ kind: 'ring', x, y, z, done: false });
+  }
+
+  say(who, text) {
+    this.radio.push({ t: this.time, who, text });
+  }
+
+  update(dt, flight) {
+    if (this.failed) return;
+    this.time += dt;
+    const obj = this.current;
+    if (!obj) return;
+    const d = Math.hypot(flight.x - obj.x, flight.y - obj.y, flight.z - obj.z);
+    if (d < RING_RADIUS * (1 + 0.3 * this.refits.nav)) {
+      this.ringsHit++;
+      this.score += 150 + this.ringsHit * 5;
+      flight.fuel = Math.min(flight.fuelCapacity || 100, flight.fuel + ENDLESS.fuelPerRing);
+      obj.done = true;
+      this.index++;
+      this.windLevel = Math.floor(this.ringsHit / 10);
+      if (this.ringsHit % 10 === 0) {
+        this.say('TOWER', `${this.ringsHit} rings! The wind is picking up — hold on tight.`);
+      }
+      this.spawnRing();
+    }
+    if (flight.crashed) {
+      this.failed = true;
+      this.failReason = `Down after ${this.ringsHit} rings. The sea keeps the score.`;
+    }
+    if (flight.fuel <= 0 && flight.agl > 30) {
+      this.failed = true;
+      this.failReason = `Out of fuel after ${this.ringsHit} rings.`;
     }
   }
-
-  if (a.crashed && !m.finished) {
-    m.finished = true;
-    events.push({ type: 'crashed' });
-  }
-  if (a.fuel <= 0 && !m.finished) {
-    // Out of fuel: glide to the ground; the sortie ends when the plane stops.
-    if (a.y <= terrainHeight(a.x, a.z) + 1) {
-      m.finished = true;
-      events.push({ type: 'outoffuel' });
-    }
-  }
-
-  // Landing: on the runway rectangle, slow, gear down, gentle descent.
-  // Only counts after the aircraft has actually been airborne for a while.
-  if (m.kind === 'sortie' && !m.finished && m.airborne && (m.airborneTime || 0) > 8 && a.grounded && m.ringIndex >= m.sortie.rings.length) {
-    const L = m.sortie.landing;
-    const dx = a.x - L.x, dz = a.z - L.z;
-    if (Math.abs(dx) < 500 && Math.abs(dz) < 500) {
-      m.landed = true; m.finished = true;
-      m.score += 300 + Math.round((a.fuel / a.fuelCapacity) * 200);
-      events.push({ type: 'landed' });
-    } else {
-      // Landed in a field: the sortie ends, no landing bonus.
-      m.finished = true;
-      events.push({ type: 'fieldlanding' });
-    }
-  } else if (m.kind === 'sortie' && !m.finished && m.airborne && (m.airborneTime || 0) > 8 && a.grounded && m.ringIndex < m.sortie.rings.length) {
-    // Landed before finishing the rings: sortie over.
-    m.finished = true;
-    events.push({ type: 'fieldlanding' });
-  }
-  return events;
 }
 
-export function computeStars(m) {
-  if (m.kind !== 'sortie') return 0;
-  let stars = 0;
-  if (m.landed) stars += 1;
-  if (m.ringsHit === m.ringsTotal) stars += 1;
-  const fuelLeft = m.aircraft.fuel / m.aircraft.fuelCapacity;
-  if (m.landed && fuelLeft > 0.25 && m.time <= m.sortie.parTime) stars += 1;
-  return stars;
+export function sortieById(id) {
+  return SORTIES.find((s) => s.id === id) || SORTIES[0];
 }
-
-export function checkFeats(m, profile) {
-  const earned = [];
-  const a = m.aircraft;
-  const has = (id) => profile.feats.includes(id);
-  const give = (id) => { if (!has(id) && !earned.includes(id)) earned.push(id); };
-  if (m.deadCentre >= 3) give('needle');
-  if (m.landed && a.speed < 60) give('gentle');
-  if (m.finished && m.kind === 'sortie' && a.fuel / a.fuelCapacity > 0.5) give('feather');
-  if (m.kind === 'sortie' && m.sortie.id === 5 && m.landed) give('nightowl');
-  if (m.kind === 'sortie' && m.sortie.id === 4 && m.landed && a.damage < 1) give('canyon');
-  if (computeStars(m) >= 3) give('fullhouse');
-  if (m.kind === 'endless' && m.ringsHit >= 20) give('endless20');
-  if (m.kind === 'sortie' && m.landed && m.time <= m.sortie.parTime - 20) give('speedy');
-  if (m.kind === 'sortie' && m.ringsHit === m.ringsTotal && m.landed) give('perfect');
-  if (m.kind === 'sortie' && m.sortie.id === 3 && m.landed) give('stormrider');
-  return earned;
-}
-
-export function newProfile() {
-  return { stars: {}, parts: 0, refits: [], feats: [], bestScore: 0 };
-}
-
-export function totalStars(profile) {
-  return Object.values(profile.stars).reduce((s, v) => s + v, 0);
-}
-
-export function applySortieResult(profile, sortieId, stars, feats) {
-  profile.stars[sortieId] = Math.max(profile.stars[sortieId] || 0, stars);
-  profile.parts = totalStars(profile) - profile.refits.reduce((s, r) => s + (r.cost || 0), 0);
-  for (const f of feats) if (!profile.feats.includes(f)) profile.feats.push(f);
-  if (totalStars(profile) >= 15) { /* veteran feat handled by caller */ }
-  return profile;
-}
-
-export function clientOf(sortie) { return CHARACTERS[sortie.client]; }

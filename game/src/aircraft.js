@@ -1,149 +1,70 @@
-// Flight model: an arcade plane with throttle, pitch, bank and stall behaviour.
-// Speeds in knots, angles in radians, positions in metres. Pure functions where possible
-// so the rules can be unit-tested in Node.
-import { PLANE } from './config.js';
-import { clamp, wrapAngle } from './random.js';
-import { terrainHeight } from './terrain.js';
+// The Kestrel: a little red twin-turboprop bush plane, built from boxes and
+// wedges in the same vertex-colour style as the world. Local space: nose
+// toward +X, right wing toward +Z (green nav light), up +Y. Parts that move
+// (one prop, one flap, one boost cone) are single centred meshes drawn once
+// per side by main.js, so each spins about its own axis.
 
-export const KNOT_TO_MS = 0.514444;
-export const MS_TO_KNOT = 1 / KNOT_TO_MS;
+import { Geometry } from './webgl.js';
 
-export function newAircraft(x, y, z, headingDeg, upgrades = {}) {
-  return {
-    x, y, z,
-    heading: (headingDeg * Math.PI) / 180,
-    pitch: 0, // rad, + = nose up
-    roll: 0, // rad, + = bank right
-    speed: 90, // knots
-    throttle: 0.65,
-    fuel: 100 * (upgrades.fuel || 1),
-    fuelCapacity: 100 * (upgrades.fuel || 1),
-    damage: 0,
-    gearDown: true,
-    flaps: false,
-    verticalSpeed: 0, // m/s, for landing judgement
-    grounded: false,
-    crashed: false,
-    upgrades,
-  };
-}
+const RED = [0.82, 0.16, 0.12];
+const RED_DARK = [0.6, 0.1, 0.08];
+const WHITE = [0.93, 0.92, 0.88];
+const GREY = [0.55, 0.56, 0.58];
+const DARK = [0.15, 0.15, 0.17];
+const GLASS = [0.35, 0.6, 0.75];
+const YELLOW = [1.0, 0.75, 0.15];
 
-// One physics step. input: {pitch: -1..1 (pull up positive), roll: -1..1 (right positive),
-// throttleDelta: -1..1, flaps, gear}. dt in seconds.
-export function stepAircraft(a, input, dt) {
-  if (a.crashed) return a;
-  const up = a.upgrades || {};
-  const thrust = up.thrust || 1;
-  const stall = PLANE.stallSpeed * (up.stall || 1);
-
-  a.throttle = clamp(a.throttle + (input.throttleDelta || 0) * dt * 0.7, 0, 1);
-  if (typeof input.flaps === 'boolean') a.flaps = input.flaps;
-  if (typeof input.gear === 'boolean') a.gearDown = input.gear;
-
-  // On the ground: roll along the strip, steer gently, rotate at speed.
-  if (a.grounded) {
-    const accel = a.throttle * 14 * thrust - (a.flaps ? 2 : 0) - a.speed * 0.03;
-    a.speed = clamp(a.speed + accel * dt, 0, PLANE.maxSpeed);
-    a.heading = wrapAngle(a.heading + (input.roll || 0) * 0.12 * dt * (a.speed / 60));
-    const v = a.speed * KNOT_TO_MS;
-    a.x += Math.sin(a.heading) * v * dt;
-    a.z += Math.cos(a.heading) * v * dt;
-    a.y = terrainHeight(a.x, a.z) + 0.4;
-    a.verticalSpeed = 0;
-    const rotateSpeed = 72 * (up.stall || 1);
-    if (a.speed > rotateSpeed && (input.pitch || 0) >= 0.2) {
-      a.grounded = false;
-      a.pitch = 0.25; // rotate firmly so the climb out-runs rising ground
-      a.y += 2;
-    }
-    a.fuel = Math.max(0, a.fuel - PLANE.fuelBurn * (0.25 + a.throttle) * dt * 0.5);
-    return a;
+export function buildAircraftMesh(renderer) {
+  const g = new Geometry();
+  // Fuselage: a long box, tapered nose wedge and tail wedge.
+  g.box(0, 0, 0, 7.2, 1.7, 1.7, RED);
+  g.wedge(4.4, -0.85, 0, 1.5, 1.7, 0.5, 2.6, RED);       // nose taper
+  g.wedge(-4.4, -0.85, 0, 1.4, 1.7, 0.4, 2.6, RED_DARK); // tail taper
+  // Cockpit glass.
+  g.box(2.6, 0.55, 0, 2.2, 0.8, 1.5, GLASS);
+  // Main wing: wide, thin, slightly swept — one box each side.
+  g.box(0.4, -0.1, 0, 2.6, 0.22, 13.5, WHITE);
+  g.box(0.4, -0.05, 0, 1.1, 0.1, 13.5, RED);             // red wing stripe
+  // Wingtip nav lights: green starboard (+Z), red port (-Z).
+  g.box(0.4, 0, 6.9, 0.5, 0.3, 0.4, [0.2, 1.0, 0.3]);
+  g.box(0.4, 0, -6.9, 0.5, 0.3, 0.4, [1.0, 0.2, 0.2]);
+  // Tail: horizontal stabiliser + vertical fin.
+  g.box(-3.9, 0.1, 0, 1.6, 0.16, 5.2, WHITE);
+  g.box(-4.2, 0.9, 0, 1.8, 1.8, 0.2, RED);
+  // Twin engine nacelles under the wings.
+  for (const s of [1, -1]) {
+    g.box(1.2, -0.55, s * 3.4, 3.4, 1.0, 1.1, GREY);
+    g.box(2.9, -0.55, s * 3.4, 0.5, 0.9, 1.0, DARK);     // intake
   }
+  // Tail number plate.
+  g.box(-4.3, 0.2, 0, 0.9, 0.7, 1.8, WHITE);
+  renderer.upload('plane', g);
 
-  // Pitch and roll follow the stick with smoothing.
-  const targetPitch = clamp((input.pitch || 0) * 0.42, -0.42, 0.42);
-  const targetRoll = clamp((input.roll || 0) * 1.15, -1.15, 1.15);
-  a.pitch += clamp(targetPitch - a.pitch, -PLANE.pitchRate * dt, PLANE.pitchRate * dt);
-  a.roll += clamp(targetRoll - a.roll, -PLANE.rollRate * dt, PLANE.rollRate * dt);
+  // One propeller, centred at the origin in the YZ plane (blades along Y and Z).
+  // main.js draws it twice, once per nacelle, spinning about the X axis.
+  const p = new Geometry();
+  p.box(0, 0, 0, 0.18, 3.4, 0.22, DARK);
+  p.box(0, 0, 0, 0.18, 0.22, 3.4, DARK);
+  renderer.upload('prop', p);
 
-  // Speed: throttle pushes toward cruise; climbing bleeds speed, diving gains it;
-  // drag grows with the square of speed; flaps add drag and lift.
-  const cruise = PLANE.cruiseSpeed * thrust * (0.55 + 0.45 * a.throttle);
-  const accel = (cruise - a.speed) * 0.22 - Math.sin(a.pitch) * 26 - (a.flaps ? 9 : 0);
-  a.speed = clamp(a.speed + accel * dt, 0, PLANE.maxSpeed);
-  const stalling = a.speed < stall;
-  const effectivePitch = a.pitch - (stalling ? 0.25 : 0);
-
-  // Heading follows bank; turn rate rises with bank and falls with speed.
-  const turn = Math.sin(a.roll) * PLANE.turnRate * (90 / Math.max(a.speed, 40));
-  a.heading = wrapAngle(a.heading + turn * dt);
-
-  // Velocity in world space.
-  const v = a.speed * KNOT_TO_MS;
-  const vy = v * Math.sin(effectivePitch) - (stalling ? 8 : 0);
-  a.verticalSpeed = vy;
-  const vh = v * Math.cos(effectivePitch);
-  a.x += Math.sin(a.heading) * vh * dt;
-  a.z += Math.cos(a.heading) * vh * dt;
-  a.y += vy * dt;
-
-  // Fuel burn scales with throttle; low fuel is a warning, empty fuel glides.
-  const burn = PLANE.fuelBurn * (0.25 + a.throttle) * dt;
-  a.fuel = Math.max(0, a.fuel - burn);
-  if (a.fuel <= 0) a.throttle = Math.max(a.throttle - dt * 0.2, 0.12);
-
-  // Terrain contact.
-  const ground = terrainHeight(a.x, a.z);
-  if (a.y <= ground + 0.4) {
-    a.y = ground + 0.4;
-    landOrCrash(a, ground);
+  // Landing gear: three legs with wheels (static mesh, drawn with the plane).
+  const lg = new Geometry();
+  for (const s of [1, -1]) {
+    lg.box(1.6, -1.5, s * 1.1, 0.3, 1.4, 0.3, GREY);
+    lg.cylinder(1.6, -2.2, s * 1.1, 0.45, 0.35, 8, DARK);
   }
-  return a;
-}
+  lg.box(-2.6, -1.5, 0, 0.3, 1.4, 0.3, GREY);
+  lg.cylinder(-2.6, -2.2, 0, 0.4, 0.3, 8, DARK);
+  renderer.upload('gear', lg);
 
-function landOrCrash(a, ground) {
-  const hard = a.verticalSpeed < -6 || a.speed > 150;
-  const inWater = ground < 1;
-  if (inWater || hard || a.speed > 165) {
-    a.crashed = true;
-    a.damage = 100;
-    return;
-  }
-  // Touchdown: gentle enough to count as landed only if slow and gear down.
-  if (a.gearDown && a.speed < 105 && a.verticalSpeed > -5) {
-    a.grounded = true;
-    a.speed = Math.max(0, a.speed - 25);
-  } else {
-    // Bounce off a rough touchdown: damage, keep flying low.
-    const armor = (a.upgrades || {}).armor || 1;
-    a.damage = Math.min(100, a.damage + 22 * armor);
-    a.y = ground + 6;
-    a.speed = Math.max(45, a.speed * 0.8);
-    if (a.damage >= 100) a.crashed = true;
-  }
-}
+  // One flap panel, centred at the origin. main.js draws it twice, hinged down.
+  const f = new Geometry();
+  f.box(0, 0, 0, 1.0, 0.1, 4.6, RED_DARK);
+  renderer.upload('flap', f);
 
-// Distance from the aircraft to a ring centre, and whether the aircraft passed
-// through the ring (within catch radius, roughly in the ring's plane).
-export function ringDistance(a, ring) {
-  const dx = a.x - ring[0], dy = a.y - ring[1], dz = a.z - ring[2];
-  return Math.sqrt(dx * dx + dy * dy + dz * dz);
-}
-
-export function passedRing(a, ring, catchRadius) {
-  return ringDistance(a, ring) < catchRadius;
-}
-
-// Dead-centre quality: 0..1, 1 = through the exact middle.
-export function ringAccuracy(a, ring) {
-  const d = ringDistance(a, ring);
-  return clamp(1 - d / ring[3], 0, 1);
-}
-
-export function formatAltFt(y) { return Math.round(y * 3.28084); }
-export function formatSpeedKt(speed) { return Math.round(speed); }
-export function formatHeadingDeg(heading) {
-  let d = Math.round((heading * 180) / Math.PI) % 360;
-  if (d < 0) d += 360;
-  return d;
+  // One boost cone, base at the origin pointing +Y. main.js rotates it to
+  // point backward (-X) and draws it behind each nacelle.
+  const b = new Geometry();
+  b.cone(0, 0, 0, 0.55, 3.4, 8, YELLOW);
+  renderer.upload('boost', b);
 }

@@ -1,67 +1,118 @@
-// Synthesised sound: no audio assets, everything from WebAudio oscillators.
-// Audio starts only after a user gesture (browser policy); all calls are safe before that.
-let ctx = null;
-let engineOsc = null;
-let engineGain = null;
-let muted = false;
+// Synthesised sound: no audio files, everything is Web Audio oscillators
+// and filtered noise. Engine hum follows the throttle, wind follows speed,
+// and events (ring, warning, touchdown, click) are short blips.
 
-export function ensureAudio() {
-  if (ctx) { if (ctx.state === 'suspended') ctx.resume(); return; }
-  try {
+export class AudioEngine {
+  constructor() {
+    this.ctx = null;
+    this.muted = false;
+    this.engineOsc = null;
+    this.engineGain = null;
+    this.windSrc = null;
+    this.windGain = null;
+    this.windFilter = null;
+  }
+
+  ensure() {
+    if (this.ctx) {
+      if (this.ctx.state === 'suspended') this.ctx.resume();
+      return;
+    }
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) return;
-    ctx = new AC();
-    engineOsc = ctx.createOscillator();
-    engineOsc.type = 'sawtooth';
-    engineOsc.frequency.value = 55;
-    const low = ctx.createBiquadFilter();
-    low.type = 'lowpass'; low.frequency.value = 420;
-    engineGain = ctx.createGain();
-    engineGain.gain.value = 0;
-    engineOsc.connect(low); low.connect(engineGain); engineGain.connect(ctx.destination);
-    engineOsc.start();
-  } catch (e) { ctx = null; }
-}
+    this.ctx = new AC();
+    // Engine: two detuned saws through a low-pass filter.
+    this.engineGain = this.ctx.createGain();
+    this.engineGain.gain.value = 0;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = 420;
+    this.engineOsc = this.ctx.createOscillator();
+    this.engineOsc.type = 'sawtooth';
+    this.engineOsc.frequency.value = 55;
+    const osc2 = this.ctx.createOscillator();
+    osc2.type = 'sawtooth';
+    osc2.frequency.value = 82.5;
+    const g2 = this.ctx.createGain();
+    g2.gain.value = 0.4;
+    this.engineOsc.connect(filter);
+    osc2.connect(g2);
+    g2.connect(filter);
+    filter.connect(this.engineGain);
+    this.engineGain.connect(this.ctx.destination);
+    this.engineOsc.start();
+    osc2.start();
+    this.osc2 = osc2;
+    // Wind: looped noise buffer through a band-pass.
+    const len = this.ctx.sampleRate * 2;
+    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    this.windSrc = this.ctx.createBufferSource();
+    this.windSrc.buffer = buf;
+    this.windSrc.loop = true;
+    this.windFilter = this.ctx.createBiquadFilter();
+    this.windFilter.type = 'bandpass';
+    this.windFilter.frequency.value = 600;
+    this.windFilter.Q.value = 0.6;
+    this.windGain = this.ctx.createGain();
+    this.windGain.gain.value = 0;
+    this.windSrc.connect(this.windFilter);
+    this.windFilter.connect(this.windGain);
+    this.windGain.connect(this.ctx.destination);
+    this.windSrc.start();
+  }
 
-export function setEngine(throttle, speed) {
-  if (!ctx || !engineOsc || muted) return;
-  const t = ctx.currentTime;
-  engineOsc.frequency.setTargetAtTime(48 + throttle * 70 + speed * 0.12, t, 0.1);
-  engineGain.gain.setTargetAtTime(muted ? 0 : 0.015 + throttle * 0.05, t, 0.1);
-}
+  setFlight(throttle, speedKt, boost) {
+    if (!this.ctx || this.muted) return;
+    const t = this.ctx.currentTime;
+    const base = 40 + throttle * 70 + (boost ? 40 : 0);
+    this.engineOsc.frequency.setTargetAtTime(base, t, 0.1);
+    this.osc2.frequency.setTargetAtTime(base * 1.5, t, 0.1);
+    this.engineGain.gain.setTargetAtTime(0.05 + throttle * 0.05, t, 0.1);
+    this.windGain.gain.setTargetAtTime(Math.min(0.12, speedKt / 2400), t, 0.2);
+    this.windFilter.frequency.setTargetAtTime(400 + speedKt * 2, t, 0.2);
+  }
 
-export function toggleMute() {
-  muted = !muted;
-  if (engineGain && ctx) engineGain.gain.setTargetAtTime(0, ctx.currentTime, 0.05);
-  return muted;
-}
+  blip(freq, dur, type = 'sine', vol = 0.15, when = 0) {
+    if (!this.ctx || this.muted) return;
+    const t = this.ctx.currentTime + when;
+    const o = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    o.type = type;
+    o.frequency.value = freq;
+    g.gain.setValueAtTime(vol, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(g);
+    g.connect(this.ctx.destination);
+    o.start(t);
+    o.stop(t + dur + 0.02);
+  }
 
-function blip(freq, dur, type = 'sine', vol = 0.12, when = 0) {
-  if (!ctx || muted) return;
-  const t0 = ctx.currentTime + when;
-  const o = ctx.createOscillator();
-  const g = ctx.createGain();
-  o.type = type; o.frequency.value = freq;
-  g.gain.setValueAtTime(0, t0);
-  g.gain.linearRampToValueAtTime(vol, t0 + 0.015);
-  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-  o.connect(g); g.connect(ctx.destination);
-  o.start(t0); o.stop(t0 + dur + 0.05);
-}
+  ring(centre) {
+    this.blip(880, 0.12, 'sine', 0.2);
+    this.blip(1320, 0.18, 'sine', 0.18, 0.09);
+    if (centre) this.blip(1760, 0.22, 'sine', 0.16, 0.18);
+  }
 
-export function ringChime() { blip(880, 0.18); blip(1318, 0.28, 'sine', 0.1, 0.07); }
-export function clickSound() { blip(660, 0.06, 'square', 0.05); }
-export function successSound() { blip(523, 0.16); blip(659, 0.16, 'sine', 0.12, 0.1); blip(784, 0.3, 'sine', 0.12, 0.2); }
-export function crashSound() {
-  if (!ctx || muted) return;
-  const t0 = ctx.currentTime;
-  const o = ctx.createOscillator();
-  const g = ctx.createGain();
-  o.type = 'sawtooth'; o.frequency.setValueAtTime(160, t0);
-  o.frequency.exponentialRampToValueAtTime(28, t0 + 0.5);
-  g.gain.setValueAtTime(0.2, t0);
-  g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.6);
-  o.connect(g); g.connect(ctx.destination);
-  o.start(t0); o.stop(t0 + 0.65);
+  warn() {
+    this.blip(440, 0.15, 'square', 0.08);
+  }
+
+  thud() {
+    this.blip(90, 0.25, 'sine', 0.25);
+    this.blip(60, 0.3, 'triangle', 0.2, 0.05);
+  }
+
+  click() {
+    this.blip(660, 0.06, 'sine', 0.1);
+  }
+
+  setMuted(m) {
+    this.muted = m;
+    if (this.ctx) {
+      this.engineGain.gain.value = m ? 0 : 0.05;
+      this.windGain.gain.value = m ? 0 : 0.02;
+    }
+  }
 }
-export function warnSound() { blip(220, 0.22, 'square', 0.07); blip(220, 0.22, 'square', 0.07, 0.25); }

@@ -1,51 +1,92 @@
-// Keyboard + mouse input. Keys are tracked as a set; the game reads a per-frame
-// control vector from it. Mouse position and clicks drive the menus.
+// Keyboard + mouse input. Arrows fly the plane, Shift/Ctrl work the throttle,
+// F flaps, G gear, C camera, Space boost, P pause, M mute. The mouse steers
+// gently while the left button is held (a virtual stick), and menus are
+// clickable. Every key the game uses is listed on the controls bar.
+
 export class Input {
-  constructor(canvas) {
+  constructor() {
     this.keys = new Set();
-    this.mouseX = 0; this.mouseY = 0;
-    this.clicked = null; // {x, y} consumed by the game each frame
-    this._down = (e) => {
-      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) e.preventDefault();
+    this.pressed = new Set(); // keys pressed since last poll (edge-triggered)
+    this.mouseDown = false;
+    this.mouseX = 0;
+    this.mouseY = 0;
+    this.mouseDX = 0;
+    this.mouseDY = 0;
+    this.onAnyKey = null;
+    this._onKeyDown = (e) => {
+      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) {
+        e.preventDefault();
+      }
+      if (!e.repeat) {
+        this.pressed.add(e.key.length === 1 ? e.key.toLowerCase() : e.key);
+        if (this.onAnyKey) this.onAnyKey();
+      }
       this.keys.add(e.key.length === 1 ? e.key.toLowerCase() : e.key);
     };
-    this._up = (e) => this.keys.delete(e.key.length === 1 ? e.key.toLowerCase() : e.key);
-    this._move = (e) => {
-      const r = canvas.getBoundingClientRect();
-      this.mouseX = (e.clientX - r.left) * (canvas.width / r.width);
-      this.mouseY = (e.clientY - r.top) * (canvas.height / r.height);
+    this._onKeyUp = (e) => {
+      this.keys.delete(e.key.length === 1 ? e.key.toLowerCase() : e.key);
     };
-    this._click = (e) => { this._move(e); this.clicked = { x: this.mouseX, y: this.mouseY }; };
-    window.addEventListener('keydown', this._down);
-    window.addEventListener('keyup', this._up);
-    canvas.addEventListener('mousemove', this._move);
-    canvas.addEventListener('click', this._click);
+    this._onMouseDown = (e) => {
+      this.mouseDown = true;
+      this.mouseX = e.clientX;
+      this.mouseY = e.clientY;
+    };
+    this._onMouseUp = () => {
+      this.mouseDown = false;
+    };
+    this._onMouseMove = (e) => {
+      if (this.mouseDown) {
+        this.mouseDX += e.clientX - this.mouseX;
+        this.mouseDY += e.clientY - this.mouseY;
+      }
+      this.mouseX = e.clientX;
+      this.mouseY = e.clientY;
+    };
+    window.addEventListener('keydown', this._onKeyDown);
+    window.addEventListener('keyup', this._onKeyUp);
+    window.addEventListener('mousedown', this._onMouseDown);
+    window.addEventListener('mouseup', this._onMouseUp);
+    window.addEventListener('mousemove', this._onMouseMove);
   }
 
-  down(...names) { return names.some((n) => this.keys.has(n)); }
-
-  // Flight control vector for this frame: pitch + = pull up, roll + = bank right.
-  flight() {
-    const pitch = (this.down('ArrowUp', 'w') ? 1 : 0) - (this.down('ArrowDown', 's') ? 1 : 0);
-    const roll = (this.down('ArrowRight', 'd') ? 1 : 0) - (this.down('ArrowLeft', 'a') ? 1 : 0);
-    const throttleDelta = (this.down('Shift') ? 1 : 0) - (this.down('Control') ? 1 : 0)
-      + (this.down('=') ? 1 : 0) - (this.down('-') ? 1 : 0);
-    return { pitch, roll, throttleDelta };
+  down(...names) {
+    return names.some((n) => this.keys.has(n));
   }
 
-  pressed(name) {
-    if (!this.keys.has(name)) return false;
-    this.keys.delete(name);
-    return true;
+  // True once, the frame after the key went down.
+  hit(...names) {
+    return names.some((n) => this.pressed.has(n));
   }
 
-  takeClick() {
-    const c = this.clicked;
-    this.clicked = null;
-    return c;
+  // Flight controls for this frame, -1..1.
+  flightControls() {
+    let pitch = 0;
+    let roll = 0;
+    if (this.down('ArrowUp')) pitch += 1;
+    if (this.down('ArrowDown')) pitch -= 1;
+    if (this.down('ArrowLeft')) roll -= 1;
+    if (this.down('ArrowRight')) roll += 1;
+    // Virtual stick: drag with the mouse held.
+    if (this.mouseDown) {
+      roll += Math.max(-1, Math.min(1, this.mouseDX / 120));
+      pitch -= Math.max(-1, Math.min(1, this.mouseDY / 120));
+    }
+    let throttle = 0;
+    if (this.down('Shift')) throttle += 1;
+    if (this.down('Control')) throttle -= 1;
+    return {
+      pitch: Math.max(-1, Math.min(1, pitch)),
+      roll: Math.max(-1, Math.min(1, roll)),
+      throttle,
+      boost: this.down(' '),
+      flaps: false, // toggled by main.js on 'f'
+      gear: true,   // toggled by main.js on 'g'
+    };
   }
 
-  isTouching(x, y, w, h) {
-    return this.mouseX >= x && this.mouseX <= x + w && this.mouseY >= y && this.mouseY <= y + h;
+  endFrame() {
+    this.pressed.clear();
+    this.mouseDX = 0;
+    this.mouseDY = 0;
   }
 }

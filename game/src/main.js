@@ -1,490 +1,554 @@
-// Skyline Courier — game loop, screens, menus, shot staging.
-// Title -> Hangar -> Briefing -> Flying -> Debrief / Crashed; Endless mode included.
-import { SORTIES, REFITS, FEATS, CHARACTERS, WORLD } from './config.js';
+// Skyline Courier 3D — boot, state machine and game loop.
+// States: title → hangar → briefing → flying → debrief → (hangar | endless).
+// The 3D view renders in every state so the title and hangar sit over a live
+// island scene; screenshots use ?shot= to jump straight to a scene.
+
+import { Renderer, mat4Perspective, mat4LookAt, mat4FromPose, mat4Multiply, mat4Translate, mat4RotateY, mat4RotateX, mat4RotateZ, mat4Identity } from './webgl.js';
+import { World, groundHeight, ringMesh, ringMeshPassed } from './world.js';
+import { buildAircraftMesh } from './aircraft.js';
+import { Flight } from './flight.js';
+import { Mission, EndlessMission, sortieById, RING_RADIUS } from './missions.js';
+import { Hud, fmtTime } from './hud.js';
 import { Input } from './input.js';
-import { stepAircraft, newAircraft } from './aircraft.js';
-import { startSortie, startEndless, stepMission, currentRing, computeStars, checkFeats, newProfile, totalStars, applySortieResult, clientOf } from './missions.js';
-import { terrainHeight, makeCamera } from './terrain.js';
-import { paletteFor, windAt, rainStreaks } from './world.js';
-import * as render from './render.js';
-import * as audio from './audio.js';
-import { clamp, lerp } from './random.js';
+import { AudioEngine } from './audio.js';
+import { Autopilot } from './autopilot.js';
+import { makeRng, clamp, lerp, degToRad, radToDeg } from './random.js';
+import { WORLD, TIME_OF_DAY, SORTIES, REGULARS, RUNWAYS, ISLANDS, FEATS, REFITS } from './config.js';
+import { loadSave, storeSave, buyRefit, awardFeat, recordSortie, starsAvailable } from './upgrades.js';
+import { parseShot, playShotPose, startShotPose } from './shots.js';
 
-const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
-const statusEl = document.getElementById('status');
+const $ = (id) => document.getElementById(id);
 
-function resize() {
-  canvas.width = window.innerWidth;
-  canvas.height = window.innerHeight;
+class Game {
+  constructor() {
+    this.canvas = $('gl');
+    this.hudCanvas = $('hud');
+    this.renderer = new Renderer(this.canvas);
+    this.hud = new Hud(this.hudCanvas);
+    this.input = new Input();
+    this.audio = new AudioEngine();
+    this.rng = makeRng(20261126);
+    this.world = new World(this.renderer, this.rng);
+    buildAircraftMesh(this.renderer);
+    ringMesh(this.renderer, 'ring');
+    ringMeshPassed(this.renderer, 'ringDone');
+    this.save = loadSave();
+    this.audio.setMuted(this.save.muted);
+    this.flight = new Flight();
+    this.flight.setRefits(this.save.refits);
+    this.autopilot = new Autopilot();
+    this.state = 'title';
+    this.sortieId = 2; // day light behind the title and hangar screens
+    this.mission = null;
+    this.endless = false;
+    this.cameraMode = 'chase';
+    this.camPos = [0, 80, 0];
+    this.camTarget = [0, 60, 0];
+    this.time = 0;
+    this.propAngle = 0;
+    this.shot = parseShot();
+    this.featToasts = [];
+    this.lastRingIndex = -1;
+    this.view = mat4Identity();
+    this.proj = mat4Identity();
+    this.paused = false;
+    this.sortieStartFuel = 100;
+    this.setupDom();
+    if (this.shot) this.applyShot();
+    this.last = performance.now();
+    requestAnimationFrame((t) => this.loop(t));
+  }
+
+  setupDom() {
+    this.screens = {
+      title: $('screen-title'),
+      hangar: $('screen-hangar'),
+      briefing: $('screen-briefing'),
+      debrief: $('screen-debrief'),
+      pause: $('screen-pause'),
+    };
+    // Title screen buttons.
+    $('btn-fly').addEventListener('click', () => this.toHangar());
+    $('btn-endless').addEventListener('click', () => this.startEndless());
+    $('btn-mute').addEventListener('click', () => this.toggleMute());
+    $('btn-hangar-back').addEventListener('click', () => this.toTitle());
+    $('btn-brief-go').addEventListener('click', () => this.startFlying());
+    $('btn-brief-back').addEventListener('click', () => this.toHangar());
+    $('btn-debrief-again').addEventListener('click', () => this.toBriefing(this.sortieId));
+    $('btn-debrief-hangar').addEventListener('click', () => this.toHangar());
+    $('btn-debrief-next').addEventListener('click', () => {
+      const next = Math.min(7, this.sortieId + 1);
+      this.toBriefing(next);
+    });
+    $('btn-pause-resume').addEventListener('click', () => this.togglePause());
+    $('btn-pause-quit').addEventListener('click', () => this.toHangar());
+    this.input.onAnyKey = () => {
+      if (this.state === 'title') this.toHangar();
+    };
+  }
+
+  showScreen(name) {
+    for (const [k, el] of Object.entries(this.screens)) {
+      el.style.display = k === name ? 'flex' : 'none';
+    }
+    $('hud-ui').style.display = this.state === 'flying' ? 'block' : 'none';
+  }
+
+  toTitle() {
+    this.state = 'title';
+    this.mission = null;
+    this.autopilot.off();
+    this.showScreen('title');
+    this.renderTitleStats();
+  }
+
+  renderTitleStats() {
+    const done = Object.keys(this.save.completed).length;
+    $('title-stats').textContent =
+      `${done}/7 sorties flown · ${this.save.stars} stars · ${Object.values(this.save.feats).filter(Boolean).length}/12 feats`;
+  }
+
+  toHangar() {
+    this.state = 'hangar';
+    this.showScreen('hangar');
+    this.renderHangar();
+  }
+
+  renderHangar() {
+    $('hangar-stars').textContent = `★ ${starsAvailable(this.save)} stars to spend`;
+    const list = $('sortie-list');
+    list.innerHTML = '';
+    for (const s of SORTIES) {
+      const stars = this.save.completed[s.id] || 0;
+      const btn = document.createElement('button');
+      btn.className = 'sortie-btn';
+      btn.innerHTML = `<b>${s.id}. ${s.name}</b><span>${'★'.repeat(stars)}${'☆'.repeat(3 - stars)}</span><small>${s.brief.slice(0, 60)}…</small>`;
+      btn.addEventListener('click', () => this.toBriefing(s.id));
+      list.appendChild(btn);
+    }
+    const refits = $('refit-list');
+    refits.innerHTML = '';
+    for (const r of REFITS) {
+      const lvl = this.save.refits[r.id];
+      const div = document.createElement('div');
+      div.className = 'refit';
+      const next = lvl < 3 ? r.levels[lvl] : null;
+      div.innerHTML = `<b>${r.name}</b><span>Lv ${lvl}/3</span><small>${r.desc}</small>` +
+        (next !== null
+          ? `<button data-refit="${r.id}">Upgrade — ${next}★</button>`
+          : '<button disabled>MAX</button>');
+      const b = div.querySelector('button[data-refit]');
+      if (b) {
+        b.addEventListener('click', () => {
+          if (buyRefit(this.save, r.id)) {
+            this.audio.click();
+            this.flight.setRefits(this.save.refits);
+            this.renderHangar();
+          }
+        });
+      }
+      refits.appendChild(div);
+    }
+    const feats = $('feat-list');
+    feats.innerHTML = '';
+    for (const f of FEATS) {
+      const got = this.save.feats[f.id];
+      const div = document.createElement('div');
+      div.className = 'feat' + (got ? ' got' : '');
+      div.innerHTML = `<b>${got ? '★' : '☆'} ${f.name}</b><small>${f.desc}</small>`;
+      feats.appendChild(div);
+    }
+  }
+
+  toBriefing(id) {
+    this.sortieId = id;
+    this.state = 'briefing';
+    const s = sortieById(id);
+    const reg = REGULARS[s.regular];
+    $('brief-title').textContent = `SORTIE ${s.id} — ${s.name.toUpperCase()}`;
+    $('brief-text').textContent = s.brief;
+    $('brief-meta').textContent = `${reg.name} · ${reg.call} · ${s.tod.toUpperCase()} · ${s.objectives.length} objectives`;
+    this.showScreen('briefing');
+  }
+
+  startFlying() {
+    const s = sortieById(this.sortieId);
+    this.endless = false;
+    this.mission = new Mission(s, this.save.refits);
+    this.startSortieFlight(s);
+  }
+
+  startEndless() {
+    this.endless = true;
+    this.sortieId = 0;
+    this.mission = new EndlessMission(this.save.refits, makeRng(777 + Date.now() % 1000));
+    this.state = 'flying';
+    const pose = this.mission.startPose ? this.mission.startPose() : { x: -220, y: 60, z: 60, heading: 90, speed: 0 };
+    this.flight.reset(pose.x, pose.y, pose.z, pose.heading, 0);
+    this.flight.setRefits(this.save.refits);
+    this.applyWind(sortieById(1));
+    this.showScreen(null);
+    this.mission.say('TOWER', 'Endless skies, Courier. Rings keep coming — how far can you fly?');
+  }
+
+  startSortieFlight(s) {
+    this.state = 'flying';
+    const pose = this.mission.startPose();
+    this.flight.reset(pose.x, pose.y, pose.z, pose.heading, 0);
+    this.flight.setRefits(this.save.refits);
+    this.applyWind(s);
+    this.sortieStartFuel = this.flight.fuel;
+    this.lastRingIndex = -1;
+    this.showScreen(null);
+    const reg = REGULARS[s.regular];
+    this.mission.say(reg.call, s.brief);
+    this.audio.ensure();
+  }
+
+  applyWind(sortie) {
+    const w = sortie.wind;
+    this.flight.windX = w[0];
+    this.flight.windZ = w[1];
+    this.flight.gust = sortie.windGust;
+  }
+
+  toDebrief() {
+    this.state = 'debrief';
+    const m = this.mission;
+    const ok = m.finished;
+    $('debrief-title').textContent = ok ? (this.endless ? 'ENDLESS SKIES' : 'SORTIE COMPLETE') : 'SORTIE FAILED';
+    $('debrief-stars').textContent = ok && !this.endless ? '★'.repeat(m.stars) + '☆'.repeat(3 - m.stars) : '';
+    $('debrief-stats').textContent = ok
+      ? `Score ${m.score} · Time ${fmtTime(m.time)} · Rings ${m.ringsHit}${this.endless ? '' : ` · Fuel ${Math.round(this.flight.fuel)}%`}`
+      : (m.failReason || 'The Kestrel did not make it.');
+    $('btn-debrief-next').style.display = ok && !this.endless && this.sortieId < 7 ? 'inline-block' : 'none';
+    this.showScreen('debrief');
+    if (ok && !this.endless) {
+      recordSortie(this.save, this.sortieId, m.stars, m.score);
+      this.checkFeats(m);
+    }
+    if (ok && this.endless) {
+      if (m.ringsHit > this.save.endlessBest) {
+        this.save.endlessBest = m.ringsHit;
+        storeSave(this.save);
+      }
+      if (m.ringsHit >= 20) this.grantFeat('endless');
+    }
+  }
+
+  checkFeats(m) {
+    if (m.ringsCentre >= 3) this.grantFeat('needle');
+    if (m.stars >= 3) this.grantFeat('ace');
+    if (this.sortieId === 1) this.grantFeat('first');
+    if (this.sortieId === 4) this.grantFeat('storm');
+    if (this.sortieId === 6) this.grantFeat('night');
+    if (this.sortieId === 7) this.grantFeat('long');
+    if (m.objectives.some((o) => o.kind === 'land' && o.runway === 'CVN' && o.done)) this.grantFeat('carrier');
+    if (this.flight.fuel >= 40) this.grantFeat('thrifty');
+    if (this.save.refits && Object.values(this.save.refits).every((v) => v >= 3)) this.grantFeat('full');
+  }
+
+  grantFeat(id) {
+    if (awardFeat(this.save, id)) {
+      const f = FEATS.find((x) => x.id === id);
+      if (f) this.toast(`FEAT — ${f.name}: ${f.desc}`);
+    }
+  }
+
+  toast(text) {
+    const el = document.createElement('div');
+    el.className = 'toast';
+    el.textContent = text;
+    $('toasts').appendChild(el);
+    setTimeout(() => el.remove(), 5000);
+  }
+
+  togglePause() {
+    if (this.state !== 'flying') return;
+    this.paused = !this.paused;
+    this.showScreen(this.paused ? 'pause' : null);
+    if (!this.paused) this.showScreen(null);
+  }
+
+  toggleMute() {
+    this.save.muted = !this.save.muted;
+    storeSave(this.save);
+    this.audio.setMuted(this.save.muted);
+    $('btn-mute').textContent = this.save.muted ? 'SOUND OFF' : 'SOUND ON';
+  }
+
+  applyShot() {
+    const { shot, seed } = this.shot;
+    this.rng = makeRng(seed * 7919 + 13);
+    if (shot === 'start') {
+      this.state = 'title';
+      const p = startShotPose();
+      this.flight.reset(p.x, p.y, p.z, p.heading, p.speed);
+      this.flight.setRefits(this.save.refits);
+      this.showScreen('title');
+    } else if (shot === 'play') {
+      const s = sortieById(2);
+      this.sortieId = 2;
+      this.endless = false;
+      this.mission = new Mission(s, this.save.refits);
+      this.state = 'flying';
+      const p = playShotPose();
+      this.flight.reset(p.x, p.y, p.z, p.heading, p.speed);
+      this.flight.throttle = p.throttle;
+      this.flight.gearDown = false; // clean flight shot, gear tucked away
+      this.flight.setRefits(this.save.refits);
+      this.applyWind(s);
+      this.autopilot.enabled = true;
+      this.autopilot.mode = 'fly';
+      const first = this.mission.current;
+      this.autopilot.target = { x: first.x, y: first.y, z: first.z };
+      this.showScreen(null);
+    } else if (shot === 'hangar') {
+      this.state = 'hangar';
+      this.showScreen('hangar');
+      this.renderHangar();
+    } else if (shot === 'end') {
+      const s = sortieById(2);
+      this.sortieId = 2;
+      this.mission = new Mission(s, this.save.refits);
+      this.mission.finished = true;
+      this.mission.stars = 3;
+      this.mission.score = 2450;
+      this.mission.time = 168;
+      this.mission.ringsHit = 5;
+      this.mission.ringsCentre = 3;
+      this.flight.reset(-40, groundHeight(-40, 60) + 0.5, 60, 0, 0);
+      this.state = 'debrief';
+      $('debrief-title').textContent = 'SORTIE COMPLETE';
+      $('debrief-stars').textContent = '★★★';
+      $('debrief-stats').textContent = 'Score 2450 · Time 02:48 · Rings 5 · Fuel 62%';
+      $('btn-debrief-next').style.display = 'inline-block';
+      this.showScreen('debrief');
+    }
+  }
+
+  loop(now) {
+    requestAnimationFrame((t) => this.loop(t));
+    let dt = Math.min(0.05, (now - this.last) / 1000);
+    this.last = now;
+    if (this.paused) dt = 0;
+    this.frameDt = dt;
+    this.time += dt;
+    this.update(dt);
+    this.render();
+    this.input.endFrame();
+  }
+
+  update(dt) {
+    // Menu keys work even when paused (dt is 0 while paused): without this
+    // the P key that pauses the game can never unpause it, because update
+    // returns before reading the key.
+    if (this.input.hit('p', 'P')) this.togglePause();
+    if (this.input.hit('m', 'M')) this.toggleMute();
+    if (dt <= 0) return;
+    const f = this.flight;
+    if (this.input.hit('c', 'C')) {
+      this.cameraMode = this.cameraMode === 'chase' ? 'cockpit' : 'chase';
+    }
+    if (this.state !== 'flying') {
+      // Idle drift on the title screen: the plane sits on the strip, camera orbits.
+      this.propAngle += dt * 2;
+      return;
+    }
+    // Toggles (edge-triggered).
+    if (this.input.hit('f', 'F')) f.flaps = !f.flaps;
+    if (this.input.hit('g', 'G')) f.gearDown = !f.gearDown;
+
+    let controls;
+    if (this.autopilot.enabled) {
+      controls = this.autopilot.controls(f);
+      // Autopilot steers; keep its flaps/gear choices.
+      f.flaps = controls.flaps;
+      f.gearDown = controls.gear;
+    } else {
+      controls = this.input.flightControls();
+      controls.flaps = f.flaps;
+      controls.gear = f.gearDown;
+    }
+    f.step(dt, controls);
+
+    // Autopilot retargeting.
+    if (this.autopilot.enabled && this.mission) {
+      const cur = this.mission.current;
+      if (cur) {
+        if (cur.kind === 'land') {
+          const rw = RUNWAYS.find((r) => r.id === cur.runway);
+          if (this.autopilot.mode !== 'land' || this.autopilot.target !== rw) {
+            this.autopilot.landOn(rw);
+          }
+        } else if (cur.kind === 'drop') {
+          if (this.autopilot.mode !== 'drop') this.autopilot.dropTo(cur.x, cur.y, cur.z);
+          this.autopilot.target = { x: cur.x, y: cur.y, z: cur.z };
+        } else if (cur.kind === 'ring') {
+          if (this.autopilot.mode !== 'fly') this.autopilot.mode = 'fly';
+          this.autopilot.target = { x: cur.x, y: cur.y, z: cur.z };
+        }
+      }
+    }
+
+    // Mission progress.
+    const prevIndex = this.mission ? this.mission.index : -1;
+    if (this.mission) this.mission.update(dt, f);
+    if (this.mission && this.mission.index !== prevIndex && this.mission.current) {
+      this.audio.ring(this.mission.ringsCentre > 0);
+      if (this.mission.current.kind === 'ring') {
+        // keep flying
+      }
+    }
+    // Speed feat.
+    if (f.speedKt > 220) this.grantFeat('speedy');
+    // Gentle landing feat.
+    if (f.landed && Math.abs(f.vsi) < 0.76) this.grantFeat('gentle');
+    // Audio follows the flight.
+    this.audio.setFlight(f.throttle, f.speedKt, f.boost);
+    if (f.stalled && Math.floor(this.time * 2) !== Math.floor((this.time - dt) * 2)) {
+      this.audio.warn();
+    }
+    // End of sortie.
+    if (this.mission && (this.mission.finished || this.mission.failed)) {
+      this.autopilot.off();
+      if (f.landed) this.audio.thud();
+      this.toDebrief();
+    }
+    this.propAngle += dt * (4 + f.throttle * 26);
+  }
+
+  render() {
+    const { w, h } = this.renderer.resize();
+    const s = this.sortieId ? sortieById(this.sortieId) : sortieById(1);
+    const tod = TIME_OF_DAY[s.tod] || TIME_OF_DAY.day;
+    const f = this.flight;
+    // Camera.
+    const fx = Math.cos(f.heading);
+    const fz = Math.sin(f.heading);
+    const px = -Math.sin(f.heading);
+    const pz = Math.cos(f.heading);
+    let eye;
+    let target;
+    if (this.state === 'title' || this.state === 'hangar' || this.state === 'briefing') {
+      // Slow orbit around the parked Kestrel, high enough that the island
+      // and the sky share the frame instead of the dirt filling it.
+      const a = this.time * 0.08;
+      eye = [f.x + Math.cos(a) * 32, f.y + 13, f.z + Math.sin(a) * 32];
+      target = [f.x, f.y + 2, f.z];
+    } else if (this.cameraMode === 'cockpit') {
+      eye = [f.x + fx * 2.4, f.y + 0.9, f.z + fz * 2.4];
+      target = [f.x + fx * 40, f.y + Math.sin(f.pitch) * 40, f.z + fz * 40];
+    } else {
+      const back = 17 + f.speedKt * 0.02;
+      const up = 5.5 + f.speedKt * 0.008;
+      const want = [f.x - fx * back, f.y + up, f.z - fz * back];
+      // Frame-rate independent follow: at 3 fps in a software renderer a
+      // per-frame lerp never catches the plane. Screenshot scenes snap the
+      // camera straight to the chase position.
+      const k = this.shot ? 1 : 1 - Math.exp(-(this.frameDt || 0.016) * 5);
+      this.camPos[0] = lerp(this.camPos[0], want[0], k);
+      this.camPos[1] = lerp(this.camPos[1], want[1], k);
+      this.camPos[2] = lerp(this.camPos[2], want[2], k);
+      eye = this.camPos;
+      target = [f.x + fx * 24, f.y + Math.sin(f.pitch) * 14, f.z + fz * 24];
+    }
+    // Camera up vector banks with the plane in chase mode:
+    // up = Ry(-heading) * Rx(roll) * (0,1,0).
+    const up = this.cameraMode === 'chase' && this.state === 'flying'
+      ? [-Math.sin(f.heading) * Math.sin(f.roll), Math.cos(f.roll), Math.cos(f.heading) * Math.sin(f.roll)]
+      : [0, 1, 0];
+    this.view = mat4LookAt(eye, target, up);
+    this.proj = mat4Perspective(degToRad(62), w / h, 0.5, 6000);
+    this.renderer.begin(tod.sky, tod.fog, WORLD.fogNear, WORLD.fogFar, tod.sunDir, tod.ambient);
+    this.renderer.setCamera(this.proj, this.view);
+    const ident = mat4Identity();
+    this.renderer.draw('terrain', ident);
+    this.renderer.draw('ocean', ident);
+    this.renderer.draw('runway', ident);
+    this.renderer.draw('town', ident);
+    this.renderer.draw('volcano', ident);
+    this.renderer.draw('carrier', ident);
+    this.renderer.draw('lighthouse', ident);
+    this.renderer.draw('clouds', ident);
+    // Rings: the next one pulses, finished ones turn green. Each ring is
+    // yawed to face the direction the plane approaches from (the previous
+    // objective, or the home strip for the first ring), so it reads as a gate
+    // to fly through rather than an edge-on hoop.
+    if (this.mission && this.state === 'flying') {
+      const objs = this.mission.objectives;
+      const start = this.mission.startPose ? this.mission.startPose() : { x: this.flight.x, y: this.flight.y, z: this.flight.z };
+      objs.forEach((obj, i) => {
+        if (obj.kind !== 'ring') return;
+        const done = obj.done;
+        const next = i === this.mission.index;
+        const prev = i > 0 ? objs[i - 1] : start;
+        const dx = obj.x - prev.x;
+        const dz = obj.z - prev.z;
+        const yaw = Math.atan2(dx, dz);
+        const m = mat4FromPose(obj.x, obj.y, obj.z, yaw, 0, 0);
+        const pulse = next ? 1 + Math.sin(this.time * 4) * 0.06 : 1;
+        const scaled = mat4Multiply(m, mat4Identity());
+        scaled[0] *= pulse; scaled[5] *= pulse; scaled[10] *= pulse;
+        this.renderer.draw(done ? 'ringDone' : 'ring', scaled);
+      });
+    }
+    // The Kestrel. Local space: nose +X, right wing +Z, up +Y.
+    // Model = T(pos) * Ry(-heading) * Rz(pitch) * Rx(roll):
+    // yaw about Y, then nose-up pitch about the span axis Z, then bank about
+    // the forward axis X.
+    const yawModel = mat4Multiply(
+      mat4Translate(f.x, f.y, f.z),
+      mat4Multiply(mat4RotateY(-f.heading), mat4Multiply(mat4RotateZ(f.pitch), mat4RotateX(f.roll))),
+    );
+    this.renderer.draw('plane', yawModel);
+    // Spinning props, one per nacelle, each about its own X axis.
+    for (const s of [1, -1]) {
+      const propModel = mat4Multiply(yawModel, mat4Multiply(mat4Translate(3.0, -0.55, s * 3.4), mat4RotateX(this.propAngle)));
+      this.renderer.draw('prop', propModel);
+    }
+    if (f.gearDown && !f.landed) this.renderer.draw('gear', yawModel);
+    if (f.flaps) {
+      for (const s of [1, -1]) {
+        const flapModel = mat4Multiply(yawModel, mat4Multiply(mat4Translate(-0.9, -0.18, s * 3.6), mat4RotateZ(-0.5)));
+        this.renderer.draw('flap', flapModel);
+      }
+    }
+    if (f.boost) {
+      for (const s of [1, -1]) {
+        const boostModel = mat4Multiply(yawModel, mat4Multiply(mat4Translate(-1.2, -0.55, s * 3.4), mat4RotateZ(Math.PI / 2)));
+        this.renderer.draw('boost', boostModel);
+      }
+    }
+    // HUD (only while flying).
+    if (this.state === 'flying' && this.mission) {
+      const cur = this.mission.current;
+      const nextRing = cur && (cur.kind === 'ring' || cur.kind === 'drop') ? cur : null;
+      this.hud.resize(w, h);
+      this.hud.draw({
+        flight: f,
+        mission: this.mission,
+        view: this.view,
+        proj: this.proj,
+        w,
+        h,
+        time: this.time,
+        nextRing,
+        runways: RUNWAYS,
+        islands: ISLANDS,
+        cameraMode: this.cameraMode,
+        boost: f.boost,
+      });
+    }
+  }
 }
-window.addEventListener('resize', resize);
-resize();
 
-const input = new Input(canvas);
-const params = new URLSearchParams(window.location.search);
-const SHOT = params.get('shot') || null;
-const SEED = Number(params.get('seed') || 1);
-
-let profile = loadProfile();
-function loadProfile() {
+document.addEventListener('DOMContentLoaded', () => {
   try {
-    const raw = window.localStorage.getItem('skyline-courier-profile');
-    if (raw) return JSON.parse(raw);
-  } catch (e) { /* offline play still works */ }
-  return newProfile();
-}
-function saveProfile() {
-  try { window.localStorage.setItem('skyline-courier-profile', JSON.stringify(profile)); } catch (e) { /* ignore */ }
-}
-
-let screen = 'title'; // title | hangar | briefing | flying | paused | debrief | crashed
-let mission = null;
-let selectedSortie = 1;
-let debriefData = null;
-let crashReason = '';
-let time = 0;
-let lastTs = 0;
-let frozen = false; // shot mode: render one frozen frame
-let buttons = [];
-let menuTime = 0;
-
-function setStatus(text) { if (statusEl) statusEl.textContent = text; }
-
-function startFlying(sortieId) {
-  mission = startSortie(sortieId, refitEffects());
-  screen = 'flying';
-  audio.ensureAudio();
-  setStatus(`Sortie ${sortieId}: ${SORTIES[sortieId - 1].name}. Throttle up with Shift, steer with the arrow keys.`);
-}
-
-function startEndlessRun() {
-  mission = startEndless(refitEffects());
-  screen = 'flying';
-  audio.ensureAudio();
-  setStatus('Endless Skies. Fly the rings, keep the fuel, see how far you get.');
-}
-
-function refitEffects() {
-  const eff = {};
-  for (const r of profile.refits) Object.assign(eff, r.effect);
-  return eff;
-}
-
-function finishMission(kind) {
-  const stars = computeStars(mission);
-  const feats = checkFeats(mission, profile);
-  if (mission.kind === 'sortie') {
-    applySortieResult(profile, mission.sortie.id, stars, feats);
-    if (totalStars(profile) >= 15 && !profile.feats.includes('veteran')) profile.feats.push('veteran');
-    if (Object.keys(profile.stars).length >= 7) profile.feats.push('ace');
-  } else {
-    for (const f of feats) if (!profile.feats.includes(f)) profile.feats.push(f);
+    new Game();
+  } catch (e) {
+    const el = document.getElementById('status');
+    if (el) el.textContent = 'Could not start the game: ' + e.message;
+    console.error(e);
   }
-  profile.bestScore = Math.max(profile.bestScore, mission.score);
-  saveProfile();
-  debriefData = { kind, stars, feats, score: mission.score, ringsHit: mission.ringsHit, ringsTotal: mission.ringsTotal, time: mission.time, fuelLeft: Math.round((mission.aircraft.fuel / mission.aircraft.fuelCapacity) * 100) };
-  screen = 'debrief';
-  audio.successSound();
-}
-
-// ---------- Shot staging (deterministic screenshots) ----------
-function stageShot() {
-  frozen = true;
-  time = 12.4;
-  if (SHOT === 'start') {
-    screen = 'title';
-  } else if (SHOT === 'play') {
-    mission = startSortie(1, {});
-    // Mid-flight: airborne, heading for ring 3, throttle up.
-    const a = mission.aircraft;
-    a.grounded = false; mission.airborne = true;
-    a.x = 1150; a.y = 330; a.z = 1900;
-    a.heading = Math.atan2(900 - 1150, 2400 - 1900);
-    a.pitch = 0.05; a.roll = -0.18; a.speed = 118; a.throttle = 0.8;
-    mission.ringIndex = 2; mission.ringsHit = 2; mission.score = 420; mission.time = 64;
-    screen = 'flying';
-  } else if (SHOT === 'landing') {
-    mission = startSortie(1, {});
-    const a = mission.aircraft;
-    a.grounded = false; mission.airborne = true;
-    // Slightly right of the centreline so the runway shows ahead, left of the aircraft.
-    a.x = -780; a.y = terrainHeight(-780, 4150) + 80; a.z = 4150;
-    a.heading = -0.12; // easing left toward the strip at z 4600
-    a.pitch = -0.06; a.roll = 0.08; a.speed = 88; a.throttle = 0.35;
-    a.gearDown = true; a.flaps = true;
-    mission.ringIndex = 5; mission.ringsHit = 5; mission.score = 1180; mission.time = 138;
-    screen = 'flying';
-  } else if (SHOT === 'end') {
-    mission = startSortie(1, {});
-    mission.ringsHit = 5; mission.ringsTotal = 5; mission.landed = true; mission.finished = true;
-    mission.score = 1640; mission.time = 142;
-    mission.aircraft.fuel = 62;
-    debriefData = { kind: 'landed', stars: 3, feats: ['needle', 'feather'], score: 1640, ringsHit: 5, ringsTotal: 5, time: 142, fuelLeft: 62 };
-    screen = 'debrief';
-  }
-}
-
-// ---------- Buttons ----------
-function button(x, y, w, h, label, action, opts = {}) {
-  buttons.push({ x, y, w, h, label, action, ...opts });
-  const hot = input.isTouching(x, y, w, h);
-  ctx.fillStyle = hot ? (opts.color || '#ff9f1c') : (opts.color || '#2b6cb0');
-  ctx.globalAlpha = opts.dim ? 0.55 : 1;
-  ctx.beginPath();
-  ctx.roundRect(x, y, w, h, 10);
-  ctx.fill();
-  ctx.globalAlpha = 1;
-  ctx.strokeStyle = 'rgba(255,255,255,0.5)';
-  ctx.lineWidth = 1.5;
-  ctx.stroke();
-  ctx.fillStyle = '#ffffff';
-  ctx.font = `bold ${opts.fontSize || 17}px system-ui, sans-serif`;
-  ctx.textAlign = 'center';
-  ctx.fillText(label, x + w / 2, y + h / 2 + 6);
-  ctx.textAlign = 'left';
-}
-
-// ---------- Screens ----------
-function drawTitle() {
-  const w = canvas.width, h = canvas.height;
-  drawBackdrop(0.15);
-  ctx.fillStyle = 'rgba(5, 12, 24, 0.55)';
-  ctx.fillRect(0, 0, w, h);
-  ctx.textAlign = 'center';
-  ctx.fillStyle = '#ffd76a';
-  ctx.font = 'bold 64px system-ui, sans-serif';
-  ctx.fillText('SKYLINE COURIER', w / 2, 118);
-  ctx.fillStyle = '#e8f2fb';
-  ctx.font = '22px system-ui, sans-serif';
-  ctx.fillText('Island Airlift — seven sorties, one little plane, the whole chain', w / 2, 156);
-  // Campaign map: 7 sortie nodes.
-  ctx.font = 'bold 15px system-ui, sans-serif';
-  const mapY = 250;
-  for (let i = 0; i < 7; i++) {
-    const x = w / 2 - 360 + i * 120;
-    const done = (profile.stars[i + 1] || 0) > 0;
-    const locked = i > 0 && !(profile.stars[i] > 0);
-    ctx.fillStyle = done ? '#1dd1a1' : locked ? '#5a6b7d' : '#ff9f1c';
-    ctx.beginPath(); ctx.arc(x, mapY, 30, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = '#0b1526';
-    ctx.fillText(String(i + 1), x, mapY + 5);
-    ctx.fillStyle = '#e8f2fb';
-    ctx.font = '13px system-ui, sans-serif';
-    ctx.fillText(SORTIES[i].name, x, mapY + 52);
-    ctx.fillStyle = '#ffd76a';
-    ctx.font = '13px system-ui, sans-serif';
-    ctx.fillText('★'.repeat(profile.stars[i + 1] || 0) || '—', x, mapY + 72);
-    ctx.font = 'bold 15px system-ui, sans-serif';
-    if (i < 6) {
-      ctx.strokeStyle = 'rgba(232,242,251,0.5)';
-      ctx.beginPath(); ctx.moveTo(x + 32, mapY); ctx.lineTo(x + 88, mapY); ctx.stroke();
-    }
-  }
-  ctx.textAlign = 'left';
-  button(w / 2 - 260, 380, 240, 52, '▶  FLY NEXT SORTIE', () => startFlying(nextSortieId()));
-  button(w / 2 + 20, 380, 240, 52, 'HANGAR — REFITS', () => { screen = 'hangar'; });
-  button(w / 2 - 260, 448, 240, 52, 'ENDLESS SKIES', () => startEndlessRun());
-  button(w / 2 + 20, 448, 240, 52, 'HOW TO FLY', () => { screen = 'howto'; });
-  ctx.fillStyle = '#b8c9db';
-  ctx.font = '14px system-ui, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText(`Stars ${totalStars(profile)}  •  Parts ${profile.parts}  •  Feats ${profile.feats.length}/${FEATS.length}  •  Best score ${profile.bestScore}`, w / 2, 530);
-  ctx.fillText('Arrow keys steer • Shift / Ctrl throttle • F flaps • G gear • P pause • M mute', w / 2, 556);
-  ctx.textAlign = 'left';
-}
-
-function nextSortieId() {
-  for (let i = 1; i <= 7; i++) if (!(profile.stars[i] > 0)) return i;
-  return 7;
-}
-
-function drawHangar() {
-  const w = canvas.width, h = canvas.height;
-  drawBackdrop(0.3);
-  ctx.fillStyle = 'rgba(5, 12, 24, 0.72)';
-  ctx.fillRect(0, 0, w, h);
-  ctx.fillStyle = '#ffd76a';
-  ctx.font = 'bold 34px system-ui, sans-serif';
-  ctx.fillText('HANGAR — REFITS', 60, 80);
-  ctx.fillStyle = '#e8f2fb';
-  ctx.font = '16px system-ui, sans-serif';
-  ctx.fillText(`Parts: ${profile.parts}  (one part per star earned — spend them on the Kestrel)`, 60, 112);
-  let y = 150;
-  for (const r of REFITS) {
-    const owned = profile.refits.some((x) => x.id === r.id);
-    const afford = profile.parts >= r.cost;
-    ctx.fillStyle = 'rgba(20, 36, 58, 0.85)';
-    ctx.beginPath(); ctx.roundRect(60, y, w - 120, 64, 10); ctx.fill();
-    ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 18px system-ui, sans-serif';
-    ctx.fillText(r.name, 80, y + 28);
-    ctx.fillStyle = '#b8c9db';
-    ctx.font = '14px system-ui, sans-serif';
-    ctx.fillText(r.desc, 80, y + 50);
-    button(w - 260, y + 12, 180, 40, owned ? 'INSTALLED ✓' : `BUY — ${r.cost} parts`, () => {
-      if (owned) return;
-      if (profile.parts < r.cost) return;
-      profile.parts -= r.cost;
-      profile.refits.push(r);
-      saveProfile();
-      audio.clickSound();
-    }, { dim: owned || !afford, color: owned ? '#1dd1a1' : '#2b6cb0' });
-    y += 80;
-  }
-  button(60, y + 10, 220, 48, '← BACK', () => { screen = 'title'; });
-}
-
-function drawHowTo() {
-  const w = canvas.width, h = canvas.height;
-  drawBackdrop(0.3);
-  ctx.fillStyle = 'rgba(5, 12, 24, 0.78)';
-  ctx.fillRect(0, 0, w, h);
-  ctx.fillStyle = '#ffd76a';
-  ctx.font = 'bold 34px system-ui, sans-serif';
-  ctx.fillText('HOW TO FLY', 60, 80);
-  ctx.fillStyle = '#e8f2fb';
-  ctx.font = '16px system-ui, sans-serif';
-  const lines = [
-    'Throttle up with Shift (down with Ctrl), then pull up on ↑ to rotate and take off.',
-    'Steer with ← → to bank; the plane turns where it banks. Watch your speed — below 52 knots you stall.',
-    'Fly through the orange rings, then land on the runway: gear down (G), flaps (F), slow and gentle.',
-    'Fuel burns with throttle and damage comes from hard landings and rough terrain.',
-    'Stars: land safely, hit every ring, and beat the par time with fuel to spare.',
-    'Spend stars on hangar refits. Fly Endless Skies for as many rings as you can.',
-    'Your regulars — Auntie Mara, Old Tano, Dr. Lila and Postmaster Ibo — are counting on you.',
-  ];
-  let y = 130;
-  for (const line of lines) { ctx.fillText('•  ' + line, 60, y); y += 34; }
-  button(60, y + 20, 220, 48, '← BACK', () => { screen = 'title'; });
-}
-
-function drawBriefing() {
-  const w = canvas.width, h = canvas.height;
-  const s = SORTIES[selectedSortie - 1];
-  const c = clientOf(s);
-  drawBackdrop(0.3);
-  ctx.fillStyle = 'rgba(5, 12, 24, 0.72)';
-  ctx.fillRect(0, 0, w, h);
-  ctx.fillStyle = '#ffd76a';
-  ctx.font = 'bold 34px system-ui, sans-serif';
-  ctx.fillText(`SORTIE ${s.id} — ${s.name.toUpperCase()}`, 60, 80);
-  ctx.fillStyle = c.color;
-  ctx.beginPath(); ctx.arc(96, 150, 34, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = '#0b1526';
-  ctx.font = 'bold 17px system-ui, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText(c.initials, 96, 156);
-  ctx.textAlign = 'left';
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 20px system-ui, sans-serif';
-  ctx.fillText(`${c.name} — ${c.role}`, 146, 146);
-  ctx.fillStyle = '#ffe9b0';
-  ctx.font = 'italic 17px system-ui, sans-serif';
-  ctx.fillText(`“${c.line}”`, 146, 176);
-  ctx.fillStyle = '#e8f2fb';
-  ctx.font = '17px system-ui, sans-serif';
-  ctx.fillText(`Mission: ${s.brief}`, 60, 230);
-  ctx.fillText(`Rings: ${s.rings.length}   •   Land at: ${s.landing.name}   •   Par time: ${Math.floor(s.parTime / 60)}:${String(s.parTime % 60).padStart(2, '0')}`, 60, 262);
-  ctx.fillText(`Weather: ${s.weather}   •   Wind: ${s.wind} kt   •   Time: ${s.timeOfDay}`, 60, 292);
-  button(60, 340, 260, 54, '▶  TAKE OFF', () => startFlying(s.id));
-  button(340, 340, 200, 54, '← BACK', () => { screen = 'title'; });
-}
-
-function drawDebrief() {
-  const w = canvas.width, h = canvas.height;
-  drawBackdrop(0.35);
-  ctx.fillStyle = 'rgba(5, 12, 24, 0.78)';
-  ctx.fillRect(0, 0, w, h);
-  const d = debriefData;
-  ctx.textAlign = 'center';
-  ctx.fillStyle = '#ffd76a';
-  ctx.font = 'bold 40px system-ui, sans-serif';
-  ctx.fillText(d.kind === 'landed' ? 'SORTIE COMPLETE' : d.kind === 'crashed' ? 'CRASHED' : 'SORTIE OVER', w / 2, 110);
-  ctx.font = 'bold 52px system-ui, sans-serif';
-  ctx.fillStyle = d.stars === 3 ? '#ffd76a' : '#e8f2fb';
-  ctx.fillText('★'.repeat(d.stars) + '☆'.repeat(3 - d.stars), w / 2, 180);
-  ctx.fillStyle = '#e8f2fb';
-  ctx.font = '19px system-ui, sans-serif';
-  ctx.fillText(`Score ${d.score}   •   Rings ${d.ringsHit}/${d.ringsTotal}   •   Time ${Math.floor(d.time / 60)}:${String(Math.floor(d.time % 60)).padStart(2, '0')}   •   Fuel left ${d.fuelLeft}%`, w / 2, 224);
-  if (d.feats.length) {
-    ctx.fillStyle = '#1dd1a1';
-    ctx.font = 'bold 17px system-ui, sans-serif';
-    ctx.fillText(`Feats earned: ${d.feats.map((f) => FEATS.find((x) => x.id === f)?.name || f).join('  •  ')}`, w / 2, 262);
-  }
-  ctx.fillStyle = '#b8c9db';
-  ctx.font = '15px system-ui, sans-serif';
-  ctx.fillText('Next time: fly the rings dead-centre, keep fuel in the tank, and land gently for the third star.', w / 2, 300);
-  ctx.textAlign = 'left';
-  button(w / 2 - 260, 350, 240, 52, '↻  FLY AGAIN', () => startFlying(mission.sortie ? mission.sortie.id : 1));
-  button(w / 2 + 20, 350, 240, 52, 'HANGAR', () => { screen = 'hangar'; });
-  button(w / 2 - 110, 420, 220, 48, '← TITLE', () => { screen = 'title'; });
-}
-
-function drawCrashed() {
-  const w = canvas.width, h = canvas.height;
-  ctx.fillStyle = 'rgba(20, 4, 4, 0.82)';
-  ctx.fillRect(0, 0, w, h);
-  ctx.textAlign = 'center';
-  ctx.fillStyle = '#ff6b6b';
-  ctx.font = 'bold 44px system-ui, sans-serif';
-  ctx.fillText('DOWN IN THE DIRT', w / 2, 200);
-  ctx.fillStyle = '#e8f2fb';
-  ctx.font = '18px system-ui, sans-serif';
-  ctx.fillText(crashReason || 'The Kestrel is a write-off. The regulars are already asking when you fly again.', w / 2, 244);
-  ctx.fillText(`Score ${mission.score}   •   Rings ${mission.ringsHit}/${mission.ringsTotal}`, w / 2, 278);
-  ctx.textAlign = 'left';
-  button(w / 2 - 110, 330, 220, 52, '↻  TRY AGAIN', () => startFlying(mission.sortie ? mission.sortie.id : 1));
-  button(w / 2 - 110, 398, 220, 48, '← TITLE', () => { screen = 'title'; });
-}
-
-// ---------- Backdrop (menu camera over the islands) ----------
-function drawBackdrop(dim) {
-  const w = canvas.width, h = canvas.height;
-  const palette = paletteFor('day');
-  render.drawSky(ctx, w, h, palette, menuTime);
-  const camX = Math.sin(menuTime * 0.02) * 1500;
-  const camZ = 4600 + Math.cos(menuTime * 0.02) * 1500;
-  const camera = makeCamera(camX, 420, camZ, Math.atan2(-camX, -camZ), -0.08, 0, w, h);
-  render.drawSea(ctx, w, h, camera, palette);
-  render.drawTerrain(ctx, camera, camX, camZ, palette);
-  ctx.fillStyle = `rgba(5, 12, 24, ${dim})`;
-  ctx.fillRect(0, 0, w, h);
-}
-
-// ---------- Flying ----------
-function drawFlying(dt) {
-  const w = canvas.width, h = canvas.height;
-  const a = mission.aircraft;
-  const s = mission.sortie;
-  const palette = paletteFor(s ? s.timeOfDay : 'day');
-  // Chase camera.
-  const fx = Math.sin(a.heading), fz = Math.cos(a.heading);
-  const camX = a.x - fx * 30, camZ = a.z - fz * 30;
-  const camY = a.y + 8 - Math.sin(a.pitch) * 6;
-  const camera = makeCamera(camX, camY, camZ, a.heading, a.pitch * 0.4 - 0.05, a.roll * 0.35, w, h);
-  render.drawSky(ctx, w, h, palette, time);
-  render.drawClouds(ctx, camera, palette, time, a.heading);
-  render.drawSea(ctx, w, h, camera, palette);
-  render.drawTerrain(ctx, camera, camX, camZ, palette);
-  if (s) render.drawRunway(ctx, camera, s.landing, palette);
-  const ring = currentRing(mission);
-  if (ring) render.drawRing(ctx, camera, ring, time, true);
-  // Next ring after the current one, faint.
-  if (mission.kind === 'sortie' && mission.ringIndex + 1 < s.rings.length) {
-    render.drawRing(ctx, camera, s.rings[mission.ringIndex + 1], time, false);
-  }
-  render.drawShadow(ctx, camera, a.x, a.y, a.z);
-  render.drawAircraft(ctx, w, h, a.roll, time, a.throttle, palette.night);
-  render.drawCenterMarker(ctx, w, h, ring, camera, a);
-  render.drawHUD(ctx, w, h, mission, profile);
-  // Storm rain.
-  if (s && s.weather === 'storm') {
-    ctx.strokeStyle = 'rgba(200, 220, 240, 0.4)';
-    ctx.lineWidth = 1;
-    for (const [x, y] of rainStreaks(90, time, w, h)) {
-      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x - 6, y + 18); ctx.stroke();
-    }
-  }
-}
-
-// ---------- Main loop ----------
-function frame(ts) {
-  const dt = frozen ? 0 : Math.min(0.05, (ts - lastTs) / 1000 || 0.016);
-  lastTs = ts;
-  time += dt;
-  menuTime += dt;
-  buttons = [];
-  const click = input.takeClick();
-  if (input.pressed('m')) audio.toggleMute();
-
-  if (screen === 'flying') {
-    if (input.pressed('p')) screen = 'paused';
-    const ctrl = input.flight();
-    if (input.pressed('f')) ctrl.flaps = !mission.aircraft.flaps;
-    if (input.pressed('g')) ctrl.gear = !mission.aircraft.gearDown;
-    // Wind drift.
-    const wind = mission.sortie ? windAt(mission.sortie.weather, mission.sortie.wind, time) : { x: 0, z: 0 };
-    stepAircraft(mission.aircraft, ctrl, dt);
-    if (!mission.aircraft.grounded) {
-      mission.aircraft.x += wind.x * dt;
-      mission.aircraft.z += wind.z * dt;
-    }
-    audio.setEngine(mission.aircraft.throttle, mission.aircraft.speed);
-    const events = stepMission(mission, dt);
-    for (const ev of events) {
-      if (ev.type === 'ring') audio.ringChime();
-      if (ev.type === 'landed') finishMission('landed');
-      if (ev.type === 'fieldlanding') finishMission('field');
-      if (ev.type === 'crashed') {
-        audio.crashSound();
-        crashReason = 'You hit the ground too hard. The Kestrel is a write-off.';
-        screen = 'crashed';
-      }
-      if (ev.type === 'outoffuel') {
-        crashReason = 'Out of fuel — the Kestrel glided down wherever she could.';
-        screen = 'crashed';
-      }
-    }
-    if (mission.aircraft.fuel < 20 && mission.aircraft.fuel > 0 && Math.floor(time) % 5 === 0 && dt > 0) audio.warnSound();
-    drawFlying(dt);
-    setStatus(`Flying: ${mission.kind === 'endless' ? 'Endless Skies' : mission.sortie.name}. Speed ${Math.round(mission.aircraft.speed)} knots, altitude ${Math.round(mission.aircraft.y * 3.28)} feet, fuel ${Math.round(mission.aircraft.fuel)} percent.`);
-  } else if (screen === 'paused') {
-    drawFlying(0);
-    ctx.fillStyle = 'rgba(5, 12, 24, 0.6)';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#ffd76a';
-    ctx.font = 'bold 40px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('PAUSED', canvas.width / 2, canvas.height / 2 - 20);
-    ctx.textAlign = 'left';
-    button(canvas.width / 2 - 110, canvas.height / 2 + 10, 220, 50, 'RESUME', () => { screen = 'flying'; });
-    if (input.pressed('p')) screen = 'flying';
-  } else if (screen === 'title') {
-    drawTitle();
-  } else if (screen === 'hangar') {
-    drawHangar();
-  } else if (screen === 'howto') {
-    drawHowTo();
-  } else if (screen === 'briefing') {
-    drawBriefing();
-  } else if (screen === 'debrief') {
-    drawDebrief();
-  } else if (screen === 'crashed') {
-    drawCrashed();
-  }
-
-  // Click handling for the current screen's buttons.
-  if (click) {
-    audio.ensureAudio();
-    for (const b of buttons) {
-      if (click.x >= b.x && click.x <= b.x + b.w && click.y >= b.y && click.y <= b.y + b.h) {
-        audio.clickSound();
-        b.action();
-        break;
-      }
-    }
-  }
-  // Title screen: clicking a sortie node opens its briefing.
-  if (screen === 'title' && click) {
-    const w = canvas.width;
-    for (let i = 0; i < 7; i++) {
-      const x = w / 2 - 360 + i * 120;
-      if (Math.hypot(click.x - x, click.y - 250) < 32) {
-        const locked = i > 0 && !(profile.stars[i] > 0);
-        if (!locked) { selectedSortie = i + 1; screen = 'briefing'; }
-      }
-    }
-  }
-
-  requestAnimationFrame(frame);
-}
-
-if (SHOT) {
-  stageShot();
-  setStatus(`Skyline Courier screenshot: ${SHOT}.`);
-  requestAnimationFrame(frame);
-} else {
-  setStatus('Skyline Courier. Choose a sortie and take off.');
-  requestAnimationFrame(frame);
-}
+});
